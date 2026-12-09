@@ -38,6 +38,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	disaggregatedset "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	"sigs.k8s.io/lws/pkg/utils"
@@ -198,8 +199,19 @@ func makeLeaderPod(leaderSts appsv1.StatefulSet, lws *leaderworkerset.LeaderWork
 		},
 		Spec: podTemplateSpec.Spec,
 	}
-	if lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] != "" {
-		pod.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] = lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey]
+	// The statefulset controller assigns the DNS identity of its pods and the
+	// pod webhook overrides the subdomain per replica. This suite runs neither,
+	// so mimic both here.
+	pod.Spec.Hostname = pod.Name
+	pod.Spec.Subdomain = leaderSts.Spec.ServiceName
+	if lws.Spec.NetworkConfig != nil && *lws.Spec.NetworkConfig.SubdomainPolicy == leaderworkerset.SubdomainUniquePerReplica {
+		pod.Spec.Subdomain = pod.Name
+	}
+	if topologyKey, ok := utils.ExclusiveTopologyKey(lws); ok {
+		pod.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] = topologyKey
+	}
+	if subGroupTopologyKey, ok := utils.SubGroupExclusiveTopologyKey(lws); ok {
+		pod.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] = subGroupTopologyKey
 	}
 	// Set the controller owner reference for garbage collection and reconciliation.
 	if err := ctrl.SetControllerReference(&leaderSts, pod, scheme.Scheme); err != nil {
@@ -343,6 +355,8 @@ func SetLeaderPodToReady(ctx context.Context, k8sClient client.Client, podName s
 		return k8sClient.Update(ctx, &leaderPod)
 	}, Timeout, Interval).Should(gomega.Succeed())
 
+	deleteWorkerStatefulSetIfExists(ctx, k8sClient, podName, lws)
+
 	gomega.Eventually(func() error {
 		var leaderPod corev1.Pod
 		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: lws.Namespace, Name: podName}, &leaderPod); err != nil {
@@ -350,12 +364,20 @@ func SetLeaderPodToReady(ctx context.Context, k8sClient client.Client, podName s
 		}
 
 		leaderPod.Status.Phase = corev1.PodRunning
-		condition := corev1.PodCondition{
-			Type:   corev1.PodReady,
-			Status: corev1.ConditionTrue,
+		found := false
+		for i, c := range leaderPod.Status.Conditions {
+			if c.Type == corev1.PodReady {
+				leaderPod.Status.Conditions[i].Status = corev1.ConditionTrue
+				found = true
+				break
+			}
 		}
-		leaderPod.Status.Conditions = append(leaderPod.Status.Conditions, condition)
-		deleteWorkerStatefulSetIfExists(ctx, k8sClient, podName, lws)
+		if !found {
+			leaderPod.Status.Conditions = append(leaderPod.Status.Conditions, corev1.PodCondition{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			})
+		}
 		return k8sClient.Status().Update(ctx, &leaderPod)
 	}, Timeout, Interval).Should(gomega.Succeed())
 }
@@ -382,13 +404,36 @@ func SetPodToPending(ctx context.Context, k8sClient client.Client, podName strin
 	}, Timeout, Interval).Should(gomega.Succeed())
 }
 
+// SetPodScheduled sets the pod to phase Pending with the given PodScheduled condition, as the scheduler would.
+func SetPodScheduled(ctx context.Context, k8sClient client.Client, podName string, lws *leaderworkerset.LeaderWorkerSet, status corev1.ConditionStatus, reason string) {
+	gomega.Eventually(func() error {
+		var pod corev1.Pod
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: lws.Namespace, Name: podName}, &pod); err != nil {
+			return err
+		}
+		pod.Status.Phase = corev1.PodPending
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: status, Reason: reason}}
+		return k8sClient.Status().Update(ctx, &pod)
+	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
 // SetPodGroupToReady set one podGroup(leaderPod+workerStatefulset) of leaderWorkerSet to ready state, workerPods not included.
 func SetPodGroupToReady(ctx context.Context, k8sClient client.Client, statefulsetName string, lws *leaderworkerset.LeaderWorkerSet) {
 	SetLeaderPodToReady(ctx, k8sClient, statefulsetName, lws)
+	var leaderSts appsv1.StatefulSet
+	gomega.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: lws.Namespace, Name: lws.Name}, &leaderSts)).To(gomega.Succeed())
+	expectedRevision := revisionutils.GetRevisionKey(&leaderSts)
+
 	gomega.Eventually(func() error {
 		var sts appsv1.StatefulSet
 		if err := k8sClient.Get(ctx, types.NamespacedName{Name: statefulsetName, Namespace: lws.Namespace}, &sts); err != nil {
 			return err
+		}
+		if sts.DeletionTimestamp != nil {
+			return fmt.Errorf("worker statefulset %s is being deleted", statefulsetName)
+		}
+		if expectedRevision != "" && revisionutils.GetRevisionKey(&sts) != expectedRevision {
+			return fmt.Errorf("worker statefulset %s has revision %s, waiting for revision %s", statefulsetName, revisionutils.GetRevisionKey(&sts), expectedRevision)
 		}
 
 		sts.Status.ReadyReplicas = *sts.Spec.Replicas
@@ -474,6 +519,15 @@ func hasAllEnvVarPopulated(pod corev1.Pod, envVars []string) bool {
 
 func HasLWSEnvVarsPopulated(pod corev1.Pod) bool {
 	return hasAllEnvVarPopulated(pod, []string{leaderworkerset.LwsLeaderAddress, leaderworkerset.LwsGroupSize, leaderworkerset.LwsWorkerIndex})
+}
+
+func HasDisaggregatedSetEnvVarsPopulated(pod corev1.Pod) bool {
+	return hasAllEnvVarPopulated(pod, []string{
+		disaggregatedset.SetNameEnv,
+		disaggregatedset.RoleEnv,
+		disaggregatedset.SliceEnv,
+		disaggregatedset.RevisionEnv,
+	})
 }
 
 func CheckAnnotation(pod corev1.Pod, key, val string) error {
@@ -570,8 +624,11 @@ func ValidatePodExclusivePlacementTerms(pod corev1.Pod, exclusiveAnnotationKey s
 	validAntiAffinity := false
 	for _, podAffinityTerm := range pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
 		if podAffinityTerm.TopologyKey == pod.Annotations[exclusiveAnnotationKey] {
+			if podAffinityTerm.LabelSelector == nil || len(podAffinityTerm.LabelSelector.MatchExpressions) == 0 {
+				continue
+			}
 			requirement := podAffinityTerm.LabelSelector.MatchExpressions[0]
-			if requirement.Key == uniqueHashLabelKey && requirement.Operator == metav1.LabelSelectorOpIn && requirement.Values[0] != "" {
+			if requirement.Key == uniqueHashLabelKey && requirement.Operator == metav1.LabelSelectorOpIn && len(requirement.Values) > 0 && requirement.Values[0] != "" {
 				validAffinity = true
 				termsCount++
 			}
@@ -579,6 +636,9 @@ func ValidatePodExclusivePlacementTerms(pod corev1.Pod, exclusiveAnnotationKey s
 	}
 	for _, podAntiAffinity := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
 		if podAntiAffinity.TopologyKey == pod.Annotations[exclusiveAnnotationKey] {
+			if podAntiAffinity.LabelSelector == nil {
+				continue
+			}
 			requirements := podAntiAffinity.LabelSelector.MatchExpressions
 			hasExist := false
 			hasNotIn := false
@@ -586,7 +646,7 @@ func ValidatePodExclusivePlacementTerms(pod corev1.Pod, exclusiveAnnotationKey s
 				if requirement.Key == uniqueHashLabelKey && requirement.Operator == metav1.LabelSelectorOpExists {
 					hasExist = true
 				}
-				if requirement.Key == uniqueHashLabelKey && requirement.Operator == metav1.LabelSelectorOpNotIn && requirement.Values[0] != "" {
+				if requirement.Key == uniqueHashLabelKey && requirement.Operator == metav1.LabelSelectorOpNotIn && len(requirement.Values) > 0 && requirement.Values[0] != "" {
 					hasNotIn = true
 				}
 			}
@@ -632,6 +692,35 @@ func UpdateSubdomainPolicy(ctx context.Context, k8sClient client.Client, lws *le
 		}
 		return k8sClient.Update(ctx, &newLws)
 	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
+// UpdateMaxGroupRestarts sets leaderWorkerTemplate.maxGroupRestarts on the LWS spec.
+func UpdateMaxGroupRestarts(ctx context.Context, k8sClient client.Client, lws *leaderworkerset.LeaderWorkerSet, n int32) {
+	gomega.Eventually(func() error {
+		var newLws leaderworkerset.LeaderWorkerSet
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &newLws); err != nil {
+			return err
+		}
+		newLws.Spec.LeaderWorkerTemplate.MaxGroupRestarts = ptr.To(n)
+		return k8sClient.Update(ctx, &newLws)
+	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
+// ExpectDegradedCondition polls until Degraded=True with the expected reason.
+func ExpectDegradedCondition(ctx context.Context, k8sClient client.Client, lws *leaderworkerset.LeaderWorkerSet, reason string) {
+	gomega.Eventually(func() (bool, error) {
+		var cur leaderworkerset.LeaderWorkerSet
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: lws.Name, Namespace: lws.Namespace}, &cur); err != nil {
+			return false, err
+		}
+		for _, c := range cur.Status.Conditions {
+			if c.Type == string(leaderworkerset.LeaderWorkerSetDegraded) && c.Status == metav1.ConditionTrue && (reason == "" || c.Reason == reason) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}, Timeout, Interval).Should(gomega.Equal(true),
+		"expected Degraded=%s condition on LWS %s/%s", reason, lws.Namespace, lws.Name)
 }
 
 func UpdateLeaderTemplate(ctx context.Context, k8sClient client.Client, leaderWorkerSet *leaderworkerset.LeaderWorkerSet) {
@@ -720,16 +809,21 @@ func SetLeaderPodsToReady(ctx context.Context, k8sClient client.Client, lws *lea
 
 func deleteWorkerStatefulSetIfExists(ctx context.Context, k8sClient client.Client, statefulsetName string, lws *leaderworkerset.LeaderWorkerSet) {
 	// in cases where size = 1, the workerstatefulset does not exist
-	gomega.Eventually(func() error {
-		var sts appsv1.StatefulSet
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: statefulsetName, Namespace: lws.Namespace}, &sts); err != nil {
-			if client.IgnoreNotFound(err) != nil {
-				return err
-			}
-			return nil
-		}
-		return k8sClient.Delete(ctx, &sts)
-	}, Timeout, Interval).Should(gomega.Succeed())
+	var leaderSts appsv1.StatefulSet
+	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: lws.Namespace, Name: lws.Name}, &leaderSts); err != nil {
+		return
+	}
+	expectedRevision := revisionutils.GetRevisionKey(&leaderSts)
+
+	var sts appsv1.StatefulSet
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: statefulsetName, Namespace: lws.Namespace}, &sts); err != nil {
+		return
+	}
+	if sts.DeletionTimestamp != nil || (expectedRevision != "" && revisionutils.GetRevisionKey(&sts) == expectedRevision) {
+		return
+	}
+
+	_ = k8sClient.Delete(ctx, &sts)
 }
 
 func DeleteLWSWithForground(ctx context.Context, k8sClient client.Client, lws *leaderworkerset.LeaderWorkerSet) {

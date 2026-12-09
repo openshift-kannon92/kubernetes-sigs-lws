@@ -1,5 +1,7 @@
 ---
 title: DisaggregatedSet API
+linkTitle: DisaggregatedSet API
+weight: 20
 content_type: tool-reference
 package: disaggregatedset.x-k8s.io/v1
 auto_generated: true
@@ -48,6 +50,22 @@ description: Generated API reference documentation for disaggregatedset.x-k8s.io
 </tbody>
 </table>
 
+## `CanaryDimension`     {#disaggregatedset-x-k8s-io-v1-CanaryDimension}
+    
+(Alias of `string`)
+
+**Appears in:**
+
+- [DisaggregatedSetCanary](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetCanary)
+
+- [DisaggregatedSetCanaryStatus](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetCanaryStatus)
+
+
+<p>CanaryDimension selects the unit used to divide a canary.</p>
+
+
+
+
 ## `DisaggregatedRoleSpec`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedRoleSpec}
     
 
@@ -74,6 +92,14 @@ RolloutStrategy.RollingUpdateConfiguration.Partition must not be set).</p>
    <p>Name is the unique identifier for this role.</p>
 </td>
 </tr>
+<tr><td><code>subRoles</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSubRoleSpec"><code>[]DisaggregatedSubRoleSpec</code></a>
+</td>
+<td>
+   <p>SubRoles partitions one LWS into pools sharing its templates.
+Child targets sum to parent replicas; omit parent scaling. Parent spec.replicas is ignored.</p>
+</td>
+</tr>
 <tr><td><code>scaling</code><br/>
 <a href="#disaggregatedset-x-k8s-io-v1-RoleScaling"><code>RoleScaling</code></a>
 </td>
@@ -91,6 +117,149 @@ auto-creates a DisaggregatedSetRoleScaler and reads its spec.replicas.</p>
 Note: Spec.RolloutStrategy.Type must be RollingUpdate (or empty) and
 Spec.RolloutStrategy.RollingUpdateConfiguration.Partition must not be set.
 DisaggregatedSet handles rollouts across roles.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `DisaggregatedSetCanary`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSetCanary}
+    
+
+**Appears in:**
+
+- [DisaggregatedSetRolloutStrategy](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRolloutStrategy)
+
+
+<p>DisaggregatedSetCanary configures a percentage-based canary rollout.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>percent</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>Percent is the new revision's requested share, using Dimension
+as the unit. By default, split each role/sub-role's groups independently in
+every slice. Omitted or 100 finishes the rollout, allows old history to be
+cleaned up, and accepts the new revision as the next canary's baseline.
+Lowering the percentage after completion does not restore retired history;
+use a Git revert for rollback after finalization.
+The oldest revision with surviving groups is recorded as the baseline;
+that choice survives controller restarts. A later template update replaces
+the canary within its share while retaining the recorded baseline's share.
+During a partial canary Percent may increase, but decreases are rejected.
+Starting a partial canary from omitted/100 requires the current generation
+to be observed, no pending canary cleanup, and every role's existing replicas
+to be on the current revision. Unready groups or single-revision scaling
+do not prevent starting a canary. Requesting finalization does not complete it.
+Start at 0 to hold the baseline before creating any canary groups.
+For a durable rollback, restore the stable templates in Git. If they match
+the surviving baseline, the rollout converges fully to it without a hold.
+Remove Percent in the same Git change to leave no canary hold.
+It does not limit initial creation when there is no old revision.
+For 1..99, the canary count rounds up and keeps at least one unit on each
+side. In groups mode, a role starting with one admitted group keeps the
+whole slice on the baseline. If both sides already have groups, reducing
+demand to one retains one group on each side instead of restarting the
+canary. This one extra group consumes surge allowance; with zero surge,
+retention is a one-group exception. Admitted zero demand or finalization
+ends retention.
+A peer resuming at one waits on the baseline without discarding existing
+canary groups in other roles; further canary growth waits until it can split.
+In slices mode the units are whole slices instead of groups.
+This is not a traffic percentage.
+While held, Immediate admits demand changes in its configured direction;
+Deferred keeps the last admitted count for that direction. Accepted demand
+resizes both shares within readiness and availability budgets. Promotion
+and replacement of the canary templates continue even with Deferred.
+Percentage changes alone never recreate retired history.
+The active role/sub-role layout must match the recorded baseline; an
+incompatible baseline blocks even if a younger revision is compatible.
+An ambiguous initial choice or conflicting recorded baselines also blocks.
+Existing roles can scale to and from zero. Scaling the whole set to zero
+retains the marked baseline's LWS templates; scale-up restores the split.
+Finalizing at 100 or by removing the field retires that baseline and its
+rollback history. Keeping 100 does not automatically hold the next template
+update below 100%; set its starting percentage with the new templates.</p>
+</td>
+</tr>
+<tr><td><code>dimension</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-CanaryDimension"><code>CanaryDimension</code></a>
+</td>
+<td>
+   <p>Dimension defaults to Groups: divide each role/sub-role within each
+slice. Slices instead promotes whole slices in ascending slice-index order.
+Dimensions cannot change while Percent is below 100.
+Slice-count changes are not supported during a partial Slices canary;
+finish at 100 or remove Percent first.
+This field has no effect when Percent is omitted or 100.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `DisaggregatedSetCanaryStatus`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSetCanaryStatus}
+    
+
+**Appears in:**
+
+- [DisaggregatedSetStatus](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetStatus)
+
+
+<p>DisaggregatedSetCanaryStatus describes an observed canary or its pending
+cleanup. Replica counts remain in RoleStatuses; this section does not drive
+rollout planning.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>percent</code> <B>[Required]</B><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>Percent is the requested canary percentage observed by the controller,
+not a measured traffic weight or a guarantee of the current replica split.</p>
+</td>
+</tr>
+<tr><td><code>dimension</code> <B>[Required]</B><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-CanaryDimension"><code>CanaryDimension</code></a>
+</td>
+<td>
+   <p>Dimension is the unit of the requested percentage: Groups or Slices.</p>
+</td>
+</tr>
+<tr><td><code>targetRevision</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>TargetRevision identifies the revision computed from the desired templates.</p>
+</td>
+</tr>
+<tr><td><code>baselineRevisions</code><br/>
+<code>[]string</code>
+</td>
+<td>
+   <p>BaselineRevisions lists the recorded baseline revision identifiers across
+slices. It is empty until the baseline markers have been observed. Different
+slices can retain different baselines; conflicting markers do not imply a
+successful hold. Consult Settled and Conditions before treating it as ready.</p>
+</td>
+</tr>
+<tr><td><code>settled</code> <B>[Required]</B><br/>
+<code>bool</code>
+</td>
+<td>
+   <p>Settled is true only when the controller reports CanaryHeld for the
+observed generation and replica demand. It confirms replica readiness,
+not application health. External scaler changes do not advance the parent
+generation; compare RoleStatuses.DesiredReplicas with the scaler targets.</p>
 </td>
 </tr>
 </tbody>
@@ -216,10 +385,103 @@ revisions so HPA observes the serving fleet during a rolling update.</p>
 </td>
 </tr>
 <tr><td><code>conditions</code><br/>
-<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta"><code>[]k8s.io/apimachinery/pkg/apis/meta/v1.Condition</code></a>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.37/#condition-v1-meta"><code>[]k8s.io/apimachinery/pkg/apis/meta/v1.Condition</code></a>
 </td>
 <td>
    <p>Conditions expose scaler-level state (Ready).</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `DisaggregatedSetRolloutStrategy`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRolloutStrategy}
+    
+
+**Appears in:**
+
+- [DisaggregatedSetSpec](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetSpec)
+
+
+<p>DisaggregatedSetRolloutStrategy configures a set-wide canary hold.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>canary</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetCanary"><code>DisaggregatedSetCanary</code></a>
+</td>
+<td>
+   <p>Canary configures the new revision's requested share during a rollout.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `DisaggregatedSetScalingPolicy`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSetScalingPolicy}
+    
+
+**Appears in:**
+
+- [DisaggregatedSetSpec](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetSpec)
+
+
+<p>DisaggregatedSetScalingPolicy configures how replica target changes interact
+with DisaggregatedSet reconciliation.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>scaleUpDuringRollout</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-RolloutScalingPolicy"><code>RolloutScalingPolicy</code></a>
+</td>
+<td>
+   <p>ScaleUpDuringRollout controls target growth while old revisions remain.
+Deferred preserves readiness-paced growth, without waiting for the entire
+rollout to finish. Immediate also tops up target replicas to desired minus
+replicas requested from all old revisions of the same role. Loading groups
+count, so readiness loss alone does not trigger extra growth.
+Old-revision retirement checks are unchanged.
+Renamed-role replacement limits still apply.
+During a partial canary, Deferred instead queues demand increases until
+finalization or a switch to Immediate. Percentage promotion still proceeds.</p>
+</td>
+</tr>
+<tr><td><code>scaleDownDuringRollout</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-RolloutScalingPolicy"><code>RolloutScalingPolicy</code></a>
+</td>
+<td>
+   <p>ScaleDownDuringRollout controls demand-driven target replica reductions.
+Deferred waits until old revisions finish draining. Immediate considers
+reductions during the rollout, preferring safe old-revision drains.
+Both policies allow scale-up and old-revision drains within rollout bounds.
+Deferred uses max(initial old replicas, effective desired) + maxSurge as
+the surge ceiling. External roles retain at least the target's current Spec
+as effective desired while old replicas of that role remain.
+Immediate uses desired + maxSurge as the surge ceiling and may shrink
+target replicas when old revisions must remain. Under both policies,
+reductions of roles still present preserve max(0, effective desired -
+maxUnavailable) Ready replicas, or avoid worsening an existing shortfall.
+Renamed-role surplus recovery uses the same availability and scheduled-startup
+protection as other target reductions. These safeguards may delay
+reductions: Immediate does not mean instant deletion.
+During a partial canary, Deferred queues demand decreases (including zero)
+until finalization or a switch to Immediate. The latest request wins.</p>
+</td>
+</tr>
+<tr><td><code>subRoleScaleDelaySeconds</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>SubRoleScaleDelaySeconds batches scale updates within a fixed window for LWS
+pools with multiple sub-roles and at least one External scaler. Defaults to 2
+seconds (range 0 to 60); zero disables it. Scaling from zero and rollouts bypass
+the delay. Controller restarts reset the window.</p>
 </td>
 </tr>
 </tbody>
@@ -235,9 +497,9 @@ revisions so HPA observes the serving fleet during a rolling update.</p>
 
 <p>DisaggregatedSetSpec defines the desired state of DisaggregatedSet.</p>
 <p>The all-or-nothing replicas rule (either every role has replicas &gt; 0, or
-every role has replicas == 0) applies only to non-External roles. External
-roles are exempt because their effective replicas live outside the DS spec —
-they are driven via DisaggregatedSetRoleScaler.spec.replicas.</p>
+every role has replicas == 0) applies only to non-External, unpartitioned
+roles. External targets come from scalers; sub-roles may independently scale
+to zero without pausing sibling routing pools.</p>
 
 
 <table class="table">
@@ -249,7 +511,7 @@ they are driven via DisaggregatedSetRoleScaler.spec.replicas.</p>
 <a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedRoleSpec"><code>[]DisaggregatedRoleSpec</code></a>
 </td>
 <td>
-   <p>Roles defines the list of roles (at least 2 required).
+   <p>Roles defines the list of roles (at least 1 required).
 Each role has a unique name and its own configuration.</p>
 </td>
 </tr>
@@ -260,6 +522,23 @@ Each role has a unique name and its own configuration.</p>
    <p>Slices is the number of independent copies of the whole role topology.
 Each slice is a complete set of all roles that rolls out independently.
 Changing Slices scales copies up or down and does not trigger a rollout.</p>
+</td>
+</tr>
+<tr><td><code>scalingPolicy</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetScalingPolicy"><code>DisaggregatedSetScalingPolicy</code></a>
+</td>
+<td>
+   <p>ScalingPolicy controls scale-up and scale-down during rolling updates.
+Omit it to use Deferred for both directions: readiness-paced growth and
+target reductions after old revisions drain.</p>
+</td>
+</tr>
+<tr><td><code>rolloutStrategy</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetRolloutStrategy"><code>DisaggregatedSetRolloutStrategy</code></a>
+</td>
+<td>
+   <p>RolloutStrategy controls progressive delivery across all roles and sub-roles.
+Changing it does not create a new revision.</p>
 </td>
 </tr>
 <tr><td><code>placementPolicy</code><br/>
@@ -292,27 +571,128 @@ created, so changing it takes effect on the next rollout.</p>
 <tbody>
     
   
+<tr><td><code>observedGeneration</code><br/>
+<code>int64</code>
+</td>
+<td>
+   <p>observedGeneration is the most recent generation observed for this DisaggregatedSet.</p>
+</td>
+</tr>
+<tr><td><code>targetRevision</code><br/>
+<code>string</code>
+</td>
+<td>
+   <p>TargetRevision identifies the revision computed from the desired templates.</p>
+</td>
+</tr>
+<tr><td><code>updatedSlices</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>UpdatedSlices counts slices where every current role has a live target-revision
+workload and no active old revision remains.</p>
+</td>
+</tr>
+<tr><td><code>updatingSlices</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>UpdatingSlices counts slices currently mid-rollout.</p>
+</td>
+</tr>
 <tr><td><code>roleStatuses</code><br/>
 <a href="#disaggregatedset-x-k8s-io-v1-RoleStatus"><code>[]RoleStatus</code></a>
 </td>
 <td>
-   <p>RoleStatuses contains the status for each role.
-The order matches spec.roles.</p>
+   <p>RoleStatuses lists current parent roles in spec order, with nested sub-role statuses.
+Parent counts include historical layouts and may exceed the visible child sum.
+Removed roles are omitted even while their groups drain.</p>
+</td>
+</tr>
+<tr><td><code>canary</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-DisaggregatedSetCanaryStatus"><code>DisaggregatedSetCanaryStatus</code></a>
+</td>
+<td>
+   <p>Canary describes a partial canary with surviving history, or its pending
+cleanup at omitted/100. Finalization clears it only after old LWS objects
+disappear. It is absent during initial creation without a baseline.</p>
 </td>
 </tr>
 <tr><td><code>conditions</code><br/>
-<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta"><code>[]k8s.io/apimachinery/pkg/apis/meta/v1.Condition</code></a>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.37/#condition-v1-meta"><code>[]k8s.io/apimachinery/pkg/apis/meta/v1.Condition</code></a>
 </td>
 <td>
    <p>conditions represent the current state of the DisaggregatedSet resource.
 Each condition has a unique type and reflects the status of a specific aspect of the resource.</p>
 <p>Standard condition types include:</p>
 <ul>
-<li>&quot;Available&quot;: the resource is fully functional</li>
-<li>&quot;Progressing&quot;: the resource is being created or updated</li>
-<li>&quot;Degraded&quot;: the resource failed to reach or maintain its desired state</li>
+<li>&quot;Available&quot;: the rollout is complete and every desired group is Ready</li>
+<li>&quot;Progressing&quot;: the resource is being created or updated
+Available is False during a successful partial canary hold. Use
+MinimumReplicasAvailable for the serving-capacity floor and application
+health checks for service health, not Available alone.</li>
 </ul>
 <p>The status of each condition is one of True, False, or Unknown.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `DisaggregatedSubRoleSpec`     {#disaggregatedset-x-k8s-io-v1-DisaggregatedSubRoleSpec}
+    
+
+**Appears in:**
+
+- [DisaggregatedRoleSpec](#disaggregatedset-x-k8s-io-v1-DisaggregatedRoleSpec)
+
+
+<p>DisaggregatedSubRoleSpec defines a scaling and routing pool sharing its parent's templates.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>name</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>Name is unique within the parent role.</p>
+</td>
+</tr>
+<tr><td><code>replicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>Replicas counts groups (Static default: 1); omit it for External scaling.</p>
+</td>
+</tr>
+<tr><td><code>scaling</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-RoleScaling"><code>RoleScaling</code></a>
+</td>
+<td>
+   <p>Scaling selects this pool's replica source.</p>
+</td>
+</tr>
+<tr><td><code>maxSurge</code><br/>
+<a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/util/intstr#IntOrString"><code>k8s.io/apimachinery/pkg/util/intstr.IntOrString</code></a>
+</td>
+<td>
+   <p>MaxSurge overrides the parent's rollout surge budget for this sub-role.
+Accepts a non-negative integer or a percentage up to 100%, rounded up
+against this sub-role's replica target. Omitted values inherit the parent;
+with no parent rollout configuration, the default is 0.</p>
+</td>
+</tr>
+<tr><td><code>maxUnavailable</code><br/>
+<a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/util/intstr#IntOrString"><code>k8s.io/apimachinery/pkg/util/intstr.IntOrString</code></a>
+</td>
+<td>
+   <p>MaxUnavailable overrides the parent's rollout unavailability budget for
+this sub-role. Accepts a non-negative integer or a percentage up to 100%,
+rounded down against this sub-role's replica target. Omitted values inherit
+the parent; with no parent rollout configuration, the default is 1. Zero is explicit.</p>
 </td>
 </tr>
 </tbody>
@@ -373,6 +753,8 @@ topologyKey. Required when Type is not None.</p>
 
 - [DisaggregatedRoleSpec](#disaggregatedset-x-k8s-io-v1-DisaggregatedRoleSpec)
 
+- [DisaggregatedSubRoleSpec](#disaggregatedset-x-k8s-io-v1-DisaggregatedSubRoleSpec)
+
 
 <p>RoleScaling configures how replicas are determined for a role. Sub-struct
 (not a bare enum) so future per-role scaling policies can be added without
@@ -417,7 +799,7 @@ inline spec.replicas; External uses the auto-created scaler CR.</p>
 - [DisaggregatedSetStatus](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetStatus)
 
 
-<p>RoleStatus defines the observed state of a single role.</p>
+<p>RoleStatus defines the observed state of a single parent role.</p>
 
 
 <table class="table">
@@ -429,7 +811,31 @@ inline spec.replicas; External uses the auto-created scaler CR.</p>
 <code>string</code>
 </td>
 <td>
-   <p>Name is the name of the role (matches spec.roles[].name).</p>
+   <p>Name is the parent role name.</p>
+</td>
+</tr>
+<tr><td><code>desiredReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>DesiredReplicas is the number of replicas the controller is driving this role
+toward, totalled across slices: its replicas, or the target of its
+DisaggregatedSetRoleScaler when its scaling mode is External. A partitioned
+role reports the sum of its sub-role targets. It is unset while any of those
+targets is unknown, for example before the scaler exists, so it is never
+mistaken for a requested zero. The Available condition is judged against it.</p>
+</td>
+</tr>
+<tr><td><code>minAvailableReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>MinAvailableReplicas is the availability floor of this role, totalled
+across slices: in each slice, desiredReplicas minus its resolved
+maxUnavailable, and never below zero. A partitioned role reports the sum
+of its sub-role floors. It is unset while any of those targets is unknown.
+The MinimumReplicasAvailable condition is judged against it. During a
+Deferred rollout the controller may protect more Ready replicas than this.</p>
 </td>
 </tr>
 <tr><td><code>replicas</code><br/>
@@ -443,7 +849,18 @@ inline spec.replicas; External uses the auto-created scaler CR.</p>
 <code>int32</code>
 </td>
 <td>
-   <p>ReadyReplicas is the number of ready replicas for this role.</p>
+   <p>ReadyReplicas is the number of ready replicas for this role.
+Sub-role readiness requires a coherent assignment across the whole group.</p>
+</td>
+</tr>
+<tr><td><code>availableReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>AvailableReplicas counts the Ready replicas that can serve requests: those
+in a revision of a slice in which every role that revision requires has
+at least one Ready replica. A Ready Prefill cannot serve without a Ready
+Decode of the same revision and slice. It never exceeds ReadyReplicas.</p>
 </td>
 </tr>
 <tr><td><code>updatedReplicas</code><br/>
@@ -451,6 +868,106 @@ inline spec.replicas; External uses the auto-created scaler CR.</p>
 </td>
 <td>
    <p>UpdatedReplicas is the number of replicas updated to the latest revision.</p>
+</td>
+</tr>
+<tr><td><code>subRoleStatuses</code><br/>
+<a href="#disaggregatedset-x-k8s-io-v1-SubRoleStatus"><code>[]SubRoleStatus</code></a>
+</td>
+<td>
+   <p>SubRoleStatuses lists the current sub-roles in spec order.
+Removed sub-roles are omitted, but their groups remain in the parent counts
+while draining. Do not add child counts to their parent aggregate.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
+## `RolloutScalingPolicy`     {#disaggregatedset-x-k8s-io-v1-RolloutScalingPolicy}
+    
+(Alias of `string`)
+
+**Appears in:**
+
+- [DisaggregatedSetScalingPolicy](#disaggregatedset-x-k8s-io-v1-DisaggregatedSetScalingPolicy)
+
+
+<p>RolloutScalingPolicy controls when a replica target change is applied during
+a rolling update. The scale-up and scale-down fields select it independently.</p>
+
+
+
+
+## `SubRoleStatus`     {#disaggregatedset-x-k8s-io-v1-SubRoleStatus}
+    
+
+**Appears in:**
+
+- [RoleStatus](#disaggregatedset-x-k8s-io-v1-RoleStatus)
+
+
+<p>SubRoleStatus defines the observed state of a sub-role within its parent.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>name</code> <B>[Required]</B><br/>
+<code>string</code>
+</td>
+<td>
+   <p>Name is the sub-role name, without the parent prefix.</p>
+</td>
+</tr>
+<tr><td><code>desiredReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>DesiredReplicas is the number of replica groups the controller is driving
+this sub-role toward, totalled across slices: its replicas, or the target of
+its DisaggregatedSetRoleScaler when its scaling mode is External. It is unset
+while that target is unknown.</p>
+</td>
+</tr>
+<tr><td><code>minAvailableReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>MinAvailableReplicas is the availability floor of this sub-role, totalled
+across slices: in each slice, desiredReplicas minus its resolved
+maxUnavailable, and never below zero. It is unset while desiredReplicas is
+unknown. The MinimumReplicasAvailable condition is judged against it.</p>
+</td>
+</tr>
+<tr><td><code>replicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>Replicas is the number of replica groups assigned to this sub-role.</p>
+</td>
+</tr>
+<tr><td><code>readyReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>ReadyReplicas counts Ready groups with a coherent whole-group assignment.</p>
+</td>
+</tr>
+<tr><td><code>availableReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>AvailableReplicas counts the Ready groups that can serve requests: those
+in a revision of a slice in which every role that revision requires has
+at least one Ready group. It never exceeds ReadyReplicas.</p>
+</td>
+</tr>
+<tr><td><code>updatedReplicas</code><br/>
+<code>int32</code>
+</td>
+<td>
+   <p>UpdatedReplicas counts groups belonging to the latest revision.</p>
 </td>
 </tr>
 </tbody>

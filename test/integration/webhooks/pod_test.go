@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	volcanov1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
+	disaggregatedset "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	"sigs.k8s.io/lws/pkg/schedulerprovider"
 	acceleratorutils "sigs.k8s.io/lws/pkg/utils/accelerators"
@@ -255,6 +256,42 @@ var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", f
 					leaderworkerset.SubGroupUniqueHashLabelKey: "uniqueHash",
 					leaderworkerset.WorkerIndexLabelKey:        "4",
 					leaderworkerset.SubGroupIndexLabelKey:      "1",
+					leaderworkerset.GroupIndexLabelKey:         "1",
+				}); diff != "" {
+					return errors.New("pod labels mismatch: " + diff)
+				}
+				return nil
+			},
+		}),
+		ginkgo.Entry("LeaderExcluded with SubGroupSize 1, expect worker subgroup index to start at 0", &testDefaultingCase{
+			makePod: func(ns *corev1.Namespace) corev1.Pod {
+				return corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-1-1",
+						Namespace: ns.Name,
+						Labels: map[string]string{
+							leaderworkerset.SetNameLabelKey:     "test",
+							leaderworkerset.WorkerIndexLabelKey: "1",
+							leaderworkerset.GroupIndexLabelKey:  "1",
+						},
+						Annotations: map[string]string{
+							leaderworkerset.SizeAnnotationKey:               "4",
+							leaderworkerset.SubGroupSizeAnnotationKey:       "1",
+							leaderworkerset.SubGroupPolicyTypeAnnotationKey: string(leaderworkerset.SubGroupPolicyTypeLeaderExcluded),
+						},
+					},
+					Spec: wrappers.MakeWorkerPodSpecWithTPUResource(),
+				}
+			},
+			checkExpectedPod: func(expected corev1.Pod, got corev1.Pod) error {
+				if got.Labels[leaderworkerset.SubGroupUniqueHashLabelKey] != "" {
+					got.Labels[leaderworkerset.SubGroupUniqueHashLabelKey] = "uniqueHash"
+				}
+				if diff := cmp.Diff(got.Labels, map[string]string{
+					leaderworkerset.SetNameLabelKey:            "test",
+					leaderworkerset.SubGroupUniqueHashLabelKey: "uniqueHash",
+					leaderworkerset.WorkerIndexLabelKey:        "1",
+					leaderworkerset.SubGroupIndexLabelKey:      "0",
 					leaderworkerset.GroupIndexLabelKey:         "1",
 				}); diff != "" {
 					return errors.New("pod labels mismatch: " + diff)
@@ -742,6 +779,60 @@ var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", f
 				return nil
 			},
 		}),
+		ginkgo.Entry("Leader pod with exclusive placement keeps user affinity on the same topology key", &testDefaultingCase{
+			makePod: func(ns *corev1.Namespace) corev1.Pod {
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-sample-1",
+						Namespace: ns.Name,
+						Labels: map[string]string{
+							leaderworkerset.SetNameLabelKey:     "test-sample",
+							leaderworkerset.WorkerIndexLabelKey: "0",
+						},
+						Annotations: map[string]string{
+							leaderworkerset.SizeAnnotationKey:         "4",
+							leaderworkerset.ExclusiveKeyAnnotationKey: "topologyKey",
+						},
+					},
+					Spec: wrappers.MakeLeaderPodSpecWithTPUResource(),
+				}
+				pod.Spec.Affinity = &corev1.Affinity{
+					PodAffinity: &corev1.PodAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+							LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+								Key:      "tier",
+								Operator: metav1.LabelSelectorOpIn,
+								Values:   []string{"cache"},
+							}}},
+							TopologyKey: "topologyKey",
+						}},
+					},
+					PodAntiAffinity: &corev1.PodAntiAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+							LabelSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+								Key:      "tier",
+								Operator: metav1.LabelSelectorOpExists,
+							}}},
+							TopologyKey: "topologyKey",
+						}},
+					},
+				}
+				return *pod
+			},
+			checkExpectedPod: func(expected corev1.Pod, got corev1.Pod) error {
+				gomega.Expect(testutils.ValidatePodExclusivePlacementTerms(got, leaderworkerset.ExclusiveKeyAnnotationKey, leaderworkerset.GroupUniqueHashLabelKey)).To(gomega.BeTrue())
+				if n := len(got.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution); n != 2 {
+					return fmt.Errorf("pod affinity terms = %d, want 2 (the user's plus the injected one)", n)
+				}
+				if n := len(got.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution); n != 2 {
+					return fmt.Errorf("pod anti-affinity terms = %d, want 2 (the user's plus the injected one)", n)
+				}
+				if got.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].LabelSelector.MatchExpressions[0].Key != "tier" {
+					return fmt.Errorf("the user's affinity term was dropped or reordered")
+				}
+				return nil
+			},
+		}),
 		ginkgo.Entry("Leader pod with exclusive placement enabled will not override other affinity terms", &testDefaultingCase{
 			makePod: func(ns *corev1.Namespace) corev1.Pod {
 				pod := &corev1.Pod{
@@ -830,6 +921,45 @@ var _ = ginkgo.Describe("leaderworkerset pod defaulting, creation and update", f
 				}
 				if err := testutils.IsContainerFirstEnvVarLWSLeaderAddress(got); err != nil {
 					return err
+				}
+				return nil
+			},
+		}),
+		ginkgo.Entry("DisaggregatedSet identity env vars should be populated", &testDefaultingCase{
+			makePod: func(ns *corev1.Namespace) corev1.Pod {
+				return corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-sample-0-abcd1234-prefill-0-1",
+						Namespace: ns.Name,
+						Labels: map[string]string{
+							leaderworkerset.SetNameLabelKey:     "test-sample-0-abcd1234-prefill",
+							leaderworkerset.WorkerIndexLabelKey: "1",
+							leaderworkerset.GroupIndexLabelKey:  "0",
+							disaggregatedset.SetNameLabelKey:    "test-sample",
+							disaggregatedset.RoleLabelKey:       "prefill",
+							disaggregatedset.SliceLabelKey:      "0",
+							disaggregatedset.RevisionLabelKey:   "abcd1234",
+						},
+						Annotations: map[string]string{
+							leaderworkerset.SizeAnnotationKey: "2",
+						},
+					},
+					Spec: wrappers.MakePodSpecWithInitContainer(),
+				}
+			},
+			checkExpectedPod: func(_ corev1.Pod, got corev1.Pod) error {
+				if !testutils.HasDisaggregatedSetEnvVarsPopulated(got) {
+					return fmt.Errorf("expected DisaggregatedSet env vars for pod %s", got.Name)
+				}
+				for name, value := range map[string]string{
+					disaggregatedset.SetNameEnv:  "test-sample",
+					disaggregatedset.RoleEnv:     "prefill",
+					disaggregatedset.SliceEnv:    "0",
+					disaggregatedset.RevisionEnv: "abcd1234",
+				} {
+					if err := testutils.CheckContainerHasCorrectEnvVar(got, corev1.EnvVar{Name: name, Value: value}); err != nil {
+						return err
+					}
 				}
 				return nil
 			},

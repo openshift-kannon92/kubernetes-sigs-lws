@@ -27,12 +27,15 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	leaderworkerset "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	"sigs.k8s.io/lws/pkg/utils"
 	revisionutils "sigs.k8s.io/lws/pkg/utils/revision"
 	statefulsetutils "sigs.k8s.io/lws/pkg/utils/statefulset"
 )
@@ -78,7 +81,9 @@ func ExpectValidServices(ctx context.Context, k8sClient client.Client, leaderWor
 			return validateService(headlessService, lws.Name, map[string]string{leaderworkerset.SetNameLabelKey: lws.Name})
 		}
 
-		for i := 0; i < int(*lws.Spec.Replicas); i++ {
+		// Ordinals beyond spec.replicas belong to surge groups, so loop up to
+		// the expected service count to validate those as well.
+		for i := 0; i < numHeadlessServices; i++ {
 			if err := k8sClient.Get(ctx, types.NamespacedName{Name: fmt.Sprintf("%s-%s", lws.Name, strconv.Itoa(i)), Namespace: lws.Namespace}, &headlessService); err != nil {
 				return false, err
 			}
@@ -124,10 +129,10 @@ func ExpectValidLeaderStatefulSet(ctx context.Context, k8sClient client.Client, 
 		if sts.Labels[leaderworkerset.SetNameLabelKey] == "" {
 			return errors.New("leader StatefulSet should have label leaderworkerset.sigs.k8s.io/name")
 		}
-		if lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] != sts.Spec.Template.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] {
+		if topologyKey, _ := utils.ExclusiveTopologyKey(&lws); topologyKey != sts.Spec.Template.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] {
 			return fmt.Errorf("mismatch exclusive placement annotation between leader statefulset and leaderworkerset")
 		}
-		if lws.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] != sts.Spec.Template.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] {
+		if topologyKey, _ := utils.SubGroupExclusiveTopologyKey(&lws); topologyKey != sts.Spec.Template.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] {
 			return fmt.Errorf("mismatch subgroup exclusive placement annotation between leader statefulset and leaderworkerset")
 		}
 		sizeAnnotation := sts.Spec.Template.Annotations[leaderworkerset.SizeAnnotationKey]
@@ -183,11 +188,12 @@ func ExpectValidLeaderStatefulSet(ctx context.Context, k8sClient client.Client, 
 			podTemplateSpec = *lws.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopy()
 		}
 		// check pod template has correct label
-		if diff := cmp.Diff(sts.Spec.Template.Labels, map[string]string{
+		wantPodLabels := map[string]string{
 			leaderworkerset.SetNameLabelKey:     lws.Name,
 			leaderworkerset.WorkerIndexLabelKey: "0",
 			leaderworkerset.RevisionKey:         hash,
-		}); diff != "" {
+		}
+		if diff := cmp.Diff(sts.Spec.Template.Labels, wantPodLabels); diff != "" {
 			return errors.New("leader StatefulSet pod template doesn't have the correct labels: " + diff)
 		}
 		// we can't do a full diff of the pod template since there will be default fields added to pod template
@@ -221,7 +227,7 @@ func ExpectValidWorkerStatefulSets(ctx context.Context, leaderWorkerSet *leaderw
 		if leaderPodScheduled && len(statefulSetList.Items)-1 != int(stsNumber) {
 			return fmt.Errorf("running worker statefulsets replicas not right, want %d, got %d", len(statefulSetList.Items)-1, stsNumber)
 		}
-		if lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] != "" && !leaderPodScheduled && len(statefulSetList.Items) != 1 {
+		if _, exclusive := utils.ExclusiveTopologyKey(&lws); exclusive && !leaderPodScheduled && len(statefulSetList.Items) != 1 {
 			return fmt.Errorf("when exclusive placement is enabled, only expect sts count to be 1")
 		}
 		var podList corev1.PodList
@@ -272,8 +278,11 @@ func ExpectValidWorkerStatefulSets(ctx context.Context, leaderWorkerSet *leaderw
 			if sts.Spec.Template.Annotations[leaderworkerset.LeaderPodNameAnnotationKey] != sts.Name {
 				return fmt.Errorf("worker statefulset pod template misses leader pod name annotation")
 			}
-			if lws.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] != sts.Spec.Template.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] {
+			if topologyKey, _ := utils.ExclusiveTopologyKey(&lws); topologyKey != sts.Spec.Template.Annotations[leaderworkerset.ExclusiveKeyAnnotationKey] {
 				return fmt.Errorf("mismatch exclusive placement annotation between worker statefulset and leaderworkerset")
+			}
+			if subGroupTopologyKey, _ := utils.SubGroupExclusiveTopologyKey(&lws); subGroupTopologyKey != sts.Spec.Template.Annotations[leaderworkerset.SubGroupExclusiveKeyAnnotationKey] {
+				return fmt.Errorf("mismatch subgroup exclusive placement annotation between worker statefulset and leaderworkerset")
 			}
 			cr, err := revisionutils.NewRevision(ctx, k8sClient, &lws, "")
 			if err != nil {
@@ -553,5 +562,55 @@ func ExpectRevisions(ctx context.Context, k8sClient client.Client, leaderWorkerS
 		}
 
 		return nil
+	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
+// ExpectWASPodGroupsScheduled verifies real scheduler placement and pod readiness,
+// using the pod references rather than reproducing the provider's naming logic.
+func ExpectWASPodGroupsScheduled(ctx context.Context, k8sClient client.Client, lws *leaderworkerset.LeaderWorkerSet, expectedPodCount int, expectedMinCounts ...int32) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		options := []client.ListOption{client.InNamespace(lws.Namespace), client.MatchingLabels{leaderworkerset.SetNameLabelKey: lws.Name}}
+		pods := &corev1.PodList{}
+		g.Expect(k8sClient.List(ctx, pods, options...)).To(gomega.Succeed())
+		g.Expect(pods.Items).To(gomega.HaveLen(expectedPodCount))
+		members := make(map[string]int)
+		for _, pod := range pods.Items {
+			g.Expect(pod.DeletionTimestamp).To(gomega.BeNil())
+			g.Expect(pod.Spec.NodeName).NotTo(gomega.BeEmpty())
+			g.Expect(pod.Spec.SchedulingGroup).NotTo(gomega.BeNil())
+			g.Expect(pod.Spec.SchedulingGroup.PodGroupName).NotTo(gomega.BeNil())
+			members[*pod.Spec.SchedulingGroup.PodGroupName]++
+			ready := false
+			for _, condition := range pod.Status.Conditions {
+				if condition.Type == corev1.PodReady {
+					ready = condition.Status == corev1.ConditionTrue
+				}
+			}
+			g.Expect(ready).To(gomega.BeTrue(), "Pod %s must be Ready", pod.Name)
+		}
+
+		workloads := &schedulingv1beta1.WorkloadList{}
+		g.Expect(k8sClient.List(ctx, workloads, options...)).To(gomega.Succeed())
+		g.Expect(workloads.Items).To(gomega.HaveLen(1))
+		workload := &workloads.Items[0]
+		g.Expect(metav1.IsControlledBy(workload, lws)).To(gomega.BeTrue())
+
+		podGroups := &schedulingv1beta1.PodGroupList{}
+		g.Expect(k8sClient.List(ctx, podGroups, options...)).To(gomega.Succeed())
+		g.Expect(podGroups.Items).To(gomega.HaveLen(len(expectedMinCounts)))
+		minCounts := make([]int32, 0, len(podGroups.Items))
+		for _, podGroup := range podGroups.Items {
+			g.Expect(podGroup.DeletionTimestamp).To(gomega.BeNil())
+			g.Expect(metav1.IsControlledBy(&podGroup, lws)).To(gomega.BeTrue())
+			g.Expect(podGroup.Spec.WorkloadRef).NotTo(gomega.BeNil())
+			g.Expect(podGroup.Spec.WorkloadRef.WorkloadName).To(gomega.Equal(workload.Name))
+			g.Expect(podGroup.Spec.SchedulingPolicy.Gang).NotTo(gomega.BeNil())
+			minCounts = append(minCounts, podGroup.Spec.SchedulingPolicy.Gang.MinCount)
+			g.Expect(members[podGroup.Name]).To(gomega.Equal(int(podGroup.Spec.SchedulingPolicy.Gang.MinCount)))
+			g.Expect(apimeta.IsStatusConditionTrue(podGroup.Status.Conditions, schedulingv1beta1.PodGroupInitiallyScheduled)).To(gomega.BeTrue())
+			delete(members, podGroup.Name)
+		}
+		g.Expect(minCounts).To(gomega.ConsistOf(expectedMinCounts))
+		g.Expect(members).To(gomega.BeEmpty(), "all pods must refer to existing PodGroups")
 	}, Timeout, Interval).Should(gomega.Succeed())
 }

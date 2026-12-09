@@ -126,6 +126,56 @@ func TestAddTPUVariables(t *testing.T) {
 			expectedTpuProcessPort:      "8476",
 		},
 		{
+			// At admission a hash leader has a host name but no pod name yet.
+			name: "Hash identity, leader pod with assigned host name",
+			pod: &corev1.Pod{
+				Spec: func() corev1.PodSpec {
+					spec := wrappers.MakeLeaderPodSpecWithTPUResource()
+					spec.Hostname = "test-sample-9f2ac71b"
+					return spec
+				}(),
+				ObjectMeta: v1.ObjectMeta{
+					GenerateName: "test-sample-7d9f8b6c4-",
+					Namespace:    "default",
+					Labels: map[string]string{
+						leaderworkerset.WorkerIndexLabelKey: "0",
+					},
+					Annotations: map[string]string{
+						LeaderRequestsTPUsAnnotationKey: "true",
+					},
+				},
+			},
+			size:                        3,
+			expectedTpuWorkerId:         "0",
+			expectedTpuWorkerHostNames:  "test-sample-9f2ac71b.default,test-sample-9f2ac71b-1.default,test-sample-9f2ac71b-2.default",
+			expectedTpuName:             "test-sample-9f2ac71b",
+			expectedTpuProcessAddresses: "test-sample-9f2ac71b.default:8476,test-sample-9f2ac71b-1.default:8476,test-sample-9f2ac71b-2.default:8476",
+			expectedTpuProcessPort:      "8476",
+		},
+		{
+			name: "Hash identity, worker pod named after the leader host name",
+			pod: &corev1.Pod{
+				Spec: wrappers.MakeLeaderPodSpecWithTPUResource(),
+				ObjectMeta: v1.ObjectMeta{
+					Name:      "test-sample-9f2ac71b-1",
+					Namespace: "default",
+					Labels: map[string]string{
+						leaderworkerset.WorkerIndexLabelKey: "1",
+					},
+					Annotations: map[string]string{
+						LeaderRequestsTPUsAnnotationKey:            "true",
+						leaderworkerset.LeaderAddressAnnotationKey: "test-sample-9f2ac71b.default.default",
+					},
+				},
+			},
+			size:                        3,
+			expectedTpuWorkerId:         "1",
+			expectedTpuWorkerHostNames:  "test-sample-9f2ac71b.default,test-sample-9f2ac71b-1.default,test-sample-9f2ac71b-2.default",
+			expectedTpuName:             "test-sample-9f2ac71b",
+			expectedTpuProcessAddresses: "test-sample-9f2ac71b.default:8476,test-sample-9f2ac71b-1.default:8476,test-sample-9f2ac71b-2.default:8476",
+			expectedTpuProcessPort:      "8476",
+		},
+		{
 			name: "Test multi-container TPU_PROCESS_ADDRESSES, leader pod",
 			pod: &corev1.Pod{
 				Spec: corev1.PodSpec{
@@ -376,6 +426,32 @@ func TestAddTPUVariablesSubGroup(t *testing.T) {
 			expectedTpuWorkerHostNames:  "test-sample-0.default",
 			expectedTpuName:             "test-sample-0",
 			expectedTpuProcessAddresses: "test-sample-0.default:8476",
+			expectedTpuProcessPort:      "8476",
+		},
+		{
+			name: "Hash identity, leader pod with assigned host name, size=2",
+			pod: &corev1.Pod{
+				Spec: func() corev1.PodSpec {
+					spec := wrappers.MakeLeaderPodSpecWithTPUResource()
+					spec.Hostname = "test-sample-9f2ac71b"
+					return spec
+				}(),
+				ObjectMeta: v1.ObjectMeta{
+					GenerateName: "test-sample-7d9f8b6c4-",
+					Namespace:    "default",
+					Labels: map[string]string{
+						leaderworkerset.WorkerIndexLabelKey:   "0",
+						leaderworkerset.SubGroupIndexLabelKey: "0",
+					},
+					Annotations: map[string]string{
+						leaderworkerset.SubGroupSizeAnnotationKey: "2",
+					},
+				},
+			},
+			expectedTpuWorkerId:         "0",
+			expectedTpuWorkerHostNames:  "test-sample-9f2ac71b.default,test-sample-9f2ac71b-1.default",
+			expectedTpuName:             "test-sample-9f2ac71b",
+			expectedTpuProcessAddresses: "test-sample-9f2ac71b.default:8476,test-sample-9f2ac71b-1.default:8476",
 			expectedTpuProcessPort:      "8476",
 		},
 		{
@@ -884,6 +960,84 @@ func TestPodRequestsTPUs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if PodRequestsTPUs(tc.podSpec) != tc.expected {
 				t.Errorf("Expected %v, got %v", tc.expected, !tc.expected)
+			}
+		})
+	}
+}
+
+// With LeaderExcluded the leader is never in a TPU subgroup, so a worker's TPU
+// env must not depend on whether the leader requests TPUs.
+func TestAddTPUVariablesSubGroupLeaderExcludedWorkers(t *testing.T) {
+	const size = 5
+	type want struct {
+		workerID  string
+		hostnames string
+	}
+	// expected[subGroupSize][workerIndex]
+	expected := map[int]map[int]want{
+		1: {
+			1: {"0", "test-sample-1.default"},
+			2: {"0", "test-sample-2.default"},
+			3: {"0", "test-sample-3.default"},
+			4: {"0", "test-sample-4.default"},
+		},
+		2: {
+			1: {"0", "test-sample-1.default,test-sample-2.default"},
+			2: {"1", "test-sample-1.default,test-sample-2.default"},
+			3: {"0", "test-sample-3.default,test-sample-4.default"},
+			4: {"1", "test-sample-3.default,test-sample-4.default"},
+		},
+	}
+
+	type testCase struct {
+		name string
+		pod  *corev1.Pod
+		want want
+	}
+	var tests []testCase
+	for _, s := range []int{1, 2} {
+		for _, leaderRequestsTPUs := range []bool{false, true} {
+			for w := 1; w < size; w++ {
+				annotations := map[string]string{
+					leaderworkerset.SubGroupSizeAnnotationKey:       strconv.Itoa(s),
+					leaderworkerset.SubGroupPolicyTypeAnnotationKey: string(leaderworkerset.SubGroupPolicyTypeLeaderExcluded),
+				}
+				if leaderRequestsTPUs {
+					annotations[LeaderRequestsTPUsAnnotationKey] = "true"
+				}
+				tests = append(tests, testCase{
+					name: "subGroupSize=" + strconv.Itoa(s) + "/leaderRequestsTPUs=" + strconv.FormatBool(leaderRequestsTPUs) + "/worker=" + strconv.Itoa(w),
+					pod: &corev1.Pod{
+						Spec: wrappers.MakeLeaderPodSpecWithTPUResource(),
+						ObjectMeta: v1.ObjectMeta{
+							Name:      "test-sample-" + strconv.Itoa(w),
+							Namespace: "default",
+							Labels: map[string]string{
+								leaderworkerset.WorkerIndexLabelKey:   strconv.Itoa(w),
+								leaderworkerset.SubGroupIndexLabelKey: strconv.Itoa((w - 1) / s),
+							},
+							Annotations: annotations,
+						},
+					},
+					want: expected[s][w],
+				})
+			}
+		}
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := AddTPUVariables(tc.pod, size); err != nil {
+				t.Fatalf("AddTPUVariables: %v", err)
+			}
+			container := &tc.pod.Spec.Containers[0]
+			_, gotID := podutils.GetEnvVarValueIfInContainer(container, TpuWorkerId)
+			if diff := cmp.Diff(tc.want.workerID, gotID); diff != "" {
+				t.Errorf("unexpected %s (-want +got):\n%s", TpuWorkerId, diff)
+			}
+			_, gotHostnames := podutils.GetEnvVarValueIfInContainer(container, TpuWorkerHostNames)
+			if diff := cmp.Diff(tc.want.hostnames, gotHostnames); diff != "" {
+				t.Errorf("unexpected %s (-want +got):\n%s", TpuWorkerHostNames, diff)
 			}
 		})
 	}
